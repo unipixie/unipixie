@@ -1,0 +1,1 @@
+include tools/setup_physgaussian.py tools/setup_solvers.py third_party/patches/*.patch third_party/patches/*.LICENSE

@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=70.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unipixie"
+version = "0.2.0"
+description = "Predict material properties for 3D physics simulation."
+requires-python = ">=3.10"
+readme = "README.md"
+license = {file = "LICENSE"}
+dependencies = [
+  "numpy>=1.23",
+  "omegaconf>=2.3",
+  "torch>=2.4",
+  "tqdm>=4.64",
+]
+
+[project.scripts]
+unipixie = "unipixie.cli:main"
+
+[project.optional-dependencies]
+tracking = ["wandb"]
+mpm = [
+  "numpy<2",
+  "torchvision",
+  "scikit-learn",
+  "plyfile==1.0.3",
+  "taichi==1.5.0",
+  "warp-lang==0.10.1",
+  "PyMCubes",
+  "h5py",
+  "opencv-python-headless<4.12",
+  "imageio[ffmpeg]>=2.31",
+]
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = false
+
+[tool.setuptools.package-data]
+unipixie = ["resources/*.yaml", "resources/simulation/*.json"]

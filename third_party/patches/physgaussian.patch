@@ -1,0 +1,1870 @@
+diff --git a/gs_simulation.py b/gs_simulation.py
+index 4fa6ef1..70e4b2f 100644
+--- a/gs_simulation.py
++++ b/gs_simulation.py
+@@ -3,13 +3,15 @@ import sys
+ sys.path.append("gaussian-splatting")
+ 
+ import argparse
+-import math
+ import cv2
+ import torch
+ import os
+ import numpy as np
+ import json
+ from tqdm import tqdm
++import imageio.v2 as imageio
++from plyfile import PlyData, PlyElement
++import shutil
+ 
+ # Gaussian splatting dependencies
+ from utils.sh_utils import eval_sh
+@@ -30,12 +32,14 @@ import warp as wp
+ 
+ # Particle filling dependencies
+ from particle_filling.filling import *
++from material_field import apply_material_field_to_simulation, transform_to_original_coordinates
+ 
+ # Utils
+ from utils.decode_param import *
+ from utils.transformation_utils import *
+ from utils.camera_view_utils import *
+ from utils.render_utils import *
++import glob
+ 
+ wp.init()
+ wp.config.verify_cuda = True
+@@ -43,6 +47,105 @@ wp.config.verify_cuda = True
+ ti.init(arch=ti.cuda, device_memory_GB=8.0)
+ 
+ 
++
++def load_point_cloud(ply_path, opacity_value=0.5, sh_degree=3):
++    """
++    Load a point cloud from a PLY file and prepare it for simulation.
++
++    Args:
++        ply_path: Path to the PLY file
++        opacity_value: Default opacity to assign to all points
++        sh_degree: SH degree for the Gaussian model
++
++    Returns:
++        Dictionary with positions, default covariances, and opacities
++    """
++
++
++    # Load the point cloud
++    plydata = PlyData.read(ply_path)
++    vertex_element = plydata['vertex']
++
++
++    # Extract positions
++    x = vertex_element['x']
++    y = vertex_element['y']
++    z = vertex_element['z']
++    positions = np.column_stack((x, y, z))
++
++    # Optional confidence/probability of material assignment
++    conf = vertex_element['conf'].astype(np.float32) if 'conf' in [p.name for p in vertex_element.properties] else np.ones(len(x), dtype=np.float32)
++
++    # Check if color data exists in the PLY file
++    # Get property names from the vertex element
++    property_names = [p.name for p in vertex_element.properties]
++    has_colors = all(color in property_names for color in ['red', 'green', 'blue'])
++
++    colors_tensor=None
++    if has_colors:
++        # Extract colors if they exist
++        red = vertex_element['red']
++        green = vertex_element['green']
++        blue = vertex_element['blue']
++        colors = np.column_stack((red, green, blue))
++        colors_tensor = torch.tensor(colors, dtype=torch.float32, device="cuda") / 255.0
++
++        # Convert colors to DC component (first spherical harmonic)
++        features_dc = colors_tensor.unsqueeze(1) / 0.282095  # SH normalization factor
++    else:
++        # Default to gray color if no colors are present
++        features_dc = torch.ones((positions.shape[0], 1, 3), device="cuda") * 0.5
++
++    # Create rest of spherical harmonics
++    features_rest = torch.zeros((positions.shape[0], (sh_degree + 1) ** 2 - 1, 3), device="cuda")
++
++    # Combine into final SH coefficients
++    shs = torch.cat([features_dc, features_rest], dim=1)
++
++    # Create default covariances (small spheres)
++    default_scale = 0.01  # Small default scale
++    cov = torch.ones((positions.shape[0], 6), device="cuda") * default_scale
++
++    # Create default opacities
++    opacities = torch.ones((positions.shape[0], 1), device="cuda") * opacity_value
++
++    # Create placeholder for screen points
++    screen_points = torch.zeros((positions.shape[0], 3), device="cuda")
++
++    positions_tensor = torch.tensor(positions, device="cuda").float()
++
++    ## if material_id is not present, then set part_labels to material_id
++    if 'part_label' not in vertex_element:
++        part_labels = vertex_element['material_id']
++    else:
++        ## material field
++        part_labels = vertex_element['part_label']
++
++    density = vertex_element['density']
++    E = vertex_element['E']
++    nu = vertex_element['nu']
++    material_id = vertex_element['material_id']
++
++
++    return {
++        "pos": positions_tensor,
++        "cov3D_precomp": cov,
++        "opacity": opacities,
++        "shs": shs,
++        "screen_points": screen_points,
++        "colors": colors_tensor,
++
++        ### material field
++        "part_labels": part_labels,
++        "density": density,
++        "E": E,
++        "nu": nu,
++        "material_id": material_id,
++        "conf": conf,
++    }
++
++
++
+ class PipelineParamsNoparse:
+     """Same as PipelineParams but without argument parser."""
+ 
+@@ -67,97 +170,87 @@ def load_checkpoint(model_path, sh_degree=3, iteration=-1):
+     return gaussians
+ 
+ 
++def compile_video(folder, output_filename, fps=30):
++    """Save a sequence of frames as a video using imageio.
++
++    Args:
++        folder (str): Directory containing the PNG frames
++        output_filename (str): Path to save the output video
++        fps (int): Frames per second
++    """
++    image = []
++    for filename in sorted(os.listdir(folder)):
++        if filename.endswith('.png'):
++            image.append(imageio.imread(os.path.join(folder, filename)))
++    imageio.mimsave(output_filename, image, fps=fps)
++    print(f"Video successfully saved to: {output_filename}")
++
++
++def setup_simulation(args):
++    """Initialize and setup the simulation environment"""
++    # Load scene config
++    print("Loading scene config...")
++    material_params, bc_params, time_params, preprocessing_params, camera_params = decode_param_json(args.config)
++
++    # Load gaussians
++    print("Loading gaussians...")
++    gaussians = load_checkpoint(args.model_path, iteration=args.iteration)
++    print("loaded from", args.model_path)
++
++    pipeline = PipelineParamsNoparse()
++    pipeline.compute_cov3D_python = True
++    background = (
++        torch.tensor([1, 1, 1], dtype=torch.float32, device="cuda")
++        if args.white_bg
++        else torch.tensor([0, 0, 0], dtype=torch.float32, device="cuda")
++    )
++
++    return material_params, bc_params, time_params, preprocessing_params, camera_params, gaussians, pipeline, background
++
++
+ if __name__ == "__main__":
+     parser = argparse.ArgumentParser()
+     parser.add_argument("--model_path", type=str, required=True)
++    parser.add_argument("--iteration", type=int, required=True)
+     parser.add_argument("--output_path", type=str, default=None)
+     parser.add_argument("--config", type=str, required=True)
+-    parser.add_argument("--output_ply", action="store_true")
+-    parser.add_argument("--output_h5", action="store_true")
+     parser.add_argument("--render_img", action="store_true")
+     parser.add_argument("--compile_video", action="store_true")
+     parser.add_argument("--white_bg", action="store_true")
+-    parser.add_argument("--debug", action="store_true")
++    parser.add_argument("--point_cloud_path", type=str, required=True, help="Path to input point cloud PLY file")
+     args = parser.parse_args()
+ 
+-    if not os.path.exists(args.model_path):
+-        AssertionError("Model path does not exist!")
+-    if not os.path.exists(args.config):
+-        AssertionError("Scene config does not exist!")
++    assert os.path.exists(args.model_path), "Model path does not exist!"
++    assert os.path.exists(args.config), "Scene config does not exist!"
+     if args.output_path is not None and not os.path.exists(args.output_path):
+         os.makedirs(args.output_path)
+ 
+-    # load scene config
+-    print("Loading scene config...")
+-    (
+-        material_params,
+-        bc_params,
+-        time_params,
+-        preprocessing_params,
+-        camera_params,
+-    ) = decode_param_json(args.config)
+-
+-    # load gaussians
+-    print("Loading gaussians...")
+-    model_path = args.model_path
+-    gaussians = load_checkpoint(model_path)
+-    pipeline = PipelineParamsNoparse()
+-    pipeline.compute_cov3D_python = True
+-    background = (
+-        torch.tensor([1, 1, 1], dtype=torch.float32, device="cuda")
+-        if args.white_bg
+-        else torch.tensor([0, 0, 0], dtype=torch.float32, device="cuda")
+-    )
++    # Setup simulation
++    material_params, bc_params, time_params, preprocessing_params, camera_params, gaussians, pipeline, background = setup_simulation(args)
+ 
+-    # init the scene
+     print("Initializing scene and pre-processing...")
+     params = load_params_from_gs(gaussians, pipeline)
+ 
+-    init_pos = params["pos"]
+-    init_cov = params["cov3D_precomp"]
+-    init_screen_points = params["screen_points"]
+-    init_opacity = params["opacity"]
+-    init_shs = params["shs"]
+-
+-    # throw away low opacity kernels
+-    mask = init_opacity[:, 0] > preprocessing_params["opacity_threshold"]
+-    init_pos = init_pos[mask, :]
+-    init_cov = init_cov[mask, :]
+-    init_opacity = init_opacity[mask, :]
+-    init_screen_points = init_screen_points[mask, :]
+-    init_shs = init_shs[mask, :]
+-
+-    # rorate and translate object
+-    if args.debug:
+-        if not os.path.exists("./log"):
+-            os.makedirs("./log")
+-        particle_position_tensor_to_ply(
+-            init_pos,
+-            "./log/init_particles.ply",
+-        )
++    mask = params["opacity"][:, 0] > preprocessing_params["opacity_threshold"]
++    init_pos = params["pos"][mask, :]
++    init_cov = params["cov3D_precomp"][mask, :]
++    init_opacity = params["opacity"][mask, :]
++    init_shs = params["shs"][mask, :]
++    init_screen_points = params["screen_points"][mask, :]
++    print(f"Particles remaining {init_pos.shape[0]} after filtering based on opacity.")
++
+     rotation_matrices = generate_rotation_matrices(
+         torch.tensor(preprocessing_params["rotation_degree"]),
+         preprocessing_params["rotation_axis"],
+     )
+     rotated_pos = apply_rotations(init_pos, rotation_matrices)
+ 
+-    if args.debug:
+-        particle_position_tensor_to_ply(rotated_pos, "./log/rotated_particles.ply")
+-
+-    # select a sim area and save params of unslected particles
+-    unselected_pos, unselected_cov, unselected_opacity, unselected_shs = (
+-        None,
+-        None,
+-        None,
+-        None,
+-    )
++    unselected_pos, unselected_cov, unselected_opacity, unselected_shs = (None, None, None, None)
+     if preprocessing_params["sim_area"] is not None:
+         boundary = preprocessing_params["sim_area"]
+-        assert len(boundary) == 6
+-        mask = torch.ones(rotated_pos.shape[0], dtype=torch.bool).to(device="cuda")
++        mask = torch.ones(rotated_pos.shape[0], dtype=torch.bool, device="cuda")
+         for i in range(3):
+-            mask = torch.logical_and(mask, rotated_pos[:, i] > boundary[2 * i])
+-            mask = torch.logical_and(mask, rotated_pos[:, i] < boundary[2 * i + 1])
++            mask &= (rotated_pos[:, i] > boundary[2 * i]) & (rotated_pos[:, i] < boundary[2 * i + 1])
+ 
+         unselected_pos = init_pos[~mask, :]
+         unselected_cov = init_cov[~mask, :]
+@@ -169,25 +262,15 @@ if __name__ == "__main__":
+         init_opacity = init_opacity[mask, :]
+         init_shs = init_shs[mask, :]
+ 
+-    transformed_pos, scale_origin, original_mean_pos = transform2origin(rotated_pos, preprocessing_params["scale"])
+-    transformed_pos = shift2center111(transformed_pos)
+-
+-    # modify covariance matrix accordingly
+-    init_cov = apply_cov_rotations(init_cov, rotation_matrices)
+-    init_cov = scale_origin * scale_origin * init_cov
++    transformed_pos, scale_origin, original_mean_pos = transform2origin(rotated_pos)
++    transformed_pos = shift2center111(transformed_pos, preprocessing_params["z_shift_value"])
++    init_cov = apply_cov_rotations(init_cov, rotation_matrices) * (scale_origin ** 2)
+ 
+-    if args.debug:
+-        particle_position_tensor_to_ply(
+-            transformed_pos,
+-            "./log/transformed_particles.ply",
+-        )
+-
+-    # fill particles if needed
+     gs_num = transformed_pos.shape[0]
+     device = "cuda:0"
+-    filling_params = preprocessing_params["particle_filling"]
++    filling_params = preprocessing_params.get("particle_filling")
+ 
+-    if filling_params is not None:
++    if filling_params:
+         print("Filling internal particles...")
+         mpm_init_pos = fill_particles(
+             pos=transformed_pos,
+@@ -204,176 +287,149 @@ if __name__ == "__main__":
+             boundary=filling_params["boundary"],
+             smooth=filling_params["smooth"],
+         ).to(device=device)
+-
+-        if args.debug:
+-            particle_position_tensor_to_ply(mpm_init_pos, "./log/filled_particles.ply")
+     else:
+         mpm_init_pos = transformed_pos.to(device=device)
+ 
+-    # init the mpm solver
+-    print("Initializing MPM solver and setting up boundary conditions...")
++    # mpm_space_bottom_z starts the object with its lowest point at that height instead of
++    # centred at z = 1. The longest side is 1 after transform2origin, so the height is taken
++    # as a share of it: an object as tall as it is long is not moved at all.
++    bottom_shift = 0.0
++    if preprocessing_params["mpm_space_bottom_z"] is not None:
++        extent = rotated_pos.max(dim=0)[0] - rotated_pos.min(dim=0)[0]
++        height = (extent[2] / extent.max()).item()
++        centred_bottom_z = 1.0 + preprocessing_params["z_shift_value"] - 0.5 * height
++        bottom_shift = preprocessing_params["mpm_space_bottom_z"] - centred_bottom_z
++        mpm_init_pos[:, 2] += bottom_shift
++        # Every later undoshift2center111 reads the shift from here.
++        preprocessing_params["z_shift_value"] += bottom_shift
++
++    print("Initializing MPM solver...")
++    grid_lim = material_params["grid_lim"]
+     mpm_init_vol = get_particle_volume(
+         mpm_init_pos,
+         material_params["n_grid"],
+-        material_params["grid_lim"] / material_params["n_grid"],
++        grid_lim / material_params["n_grid"],
+         unifrom=material_params["material"] == "sand",
+     ).to(device=device)
+ 
+-    if filling_params is not None and filling_params["visualize"] == True:
+-        shs, opacity, mpm_init_cov = init_filled_particles(
+-            mpm_init_pos[:gs_num],
+-            init_shs,
+-            init_cov,
+-            init_opacity,
+-            mpm_init_pos[gs_num:],
++    if filling_params and filling_params.get("visualize", False):
++        shs_render, opacity_render, mpm_init_cov = init_filled_particles(
++            mpm_init_pos[:gs_num], init_shs, init_cov, init_opacity, mpm_init_pos[gs_num:]
+         )
+         gs_num = mpm_init_pos.shape[0]
+     else:
+         mpm_init_cov = torch.zeros((mpm_init_pos.shape[0], 6), device=device)
+         mpm_init_cov[:gs_num] = init_cov
+-        shs = init_shs
+-        opacity = init_opacity
++        shs_render, opacity_render = init_shs, init_opacity
+ 
+-    if args.debug:
+-        print("check *.ply files to see if it's ready for simulation")
+-
+-    # set up the mpm solver
+     mpm_solver = MPM_Simulator_WARP(10)
+     mpm_solver.load_initial_data_from_torch(
+-        mpm_init_pos,
+-        mpm_init_vol,
+-        mpm_init_cov,
+-        n_grid=material_params["n_grid"],
+-        grid_lim=material_params["grid_lim"],
++        mpm_init_pos, mpm_init_vol, mpm_init_cov,
++        n_grid=material_params["n_grid"], grid_lim=grid_lim
+     )
+     mpm_solver.set_parameters_dict(material_params)
+-
+-    # Note: boundary conditions may depend on mass, so the order cannot be changed!
+     set_boundary_conditions(mpm_solver, bc_params, time_params)
+ 
++    pc_params = load_point_cloud(args.point_cloud_path)
++    conf_values, collected_bcs = apply_material_field_to_simulation(
++        mpm_solver, pc_params, device=device,
++        scale_origin=scale_origin, original_mean_pos=original_mean_pos,
++        rotation_matrices=rotation_matrices,
++        fix_ground=preprocessing_params["fix_ground"],
++        ground_delta_z=preprocessing_params["ground_delta_z"],
++        ground_anchor_percentile=preprocessing_params["ground_anchor_percentile"],
++        stationary_cluster_buffer=preprocessing_params["stationary_cluster_buffer"],
++    k_smoothing_neighbors=preprocessing_params["k_smoothing_neighbors"],
++        # Every MPM particle takes the material of its nearest material points, however far.
++        nn_distance_threshold=10000.0,
++        z_shift_value=preprocessing_params["z_shift_value"],
++        only_handle_largest_cluster=preprocessing_params["only_handle_largest_cluster"],
++    )
++
+     mpm_solver.finalize_mu_lam()
+ 
+-    # camera setting
+-    mpm_space_viewpoint_center = (
+-        torch.tensor(camera_params["mpm_space_viewpoint_center"]).reshape((1, 3)).cuda()
+-    )
+-    mpm_space_vertical_upward_axis = (
+-        torch.tensor(camera_params["mpm_space_vertical_upward_axis"])
+-        .reshape((1, 3))
+-        .cuda()
+-    )
+-    (
+-        viewpoint_center_worldspace,
+-        observant_coordinates,
+-    ) = get_center_view_worldspace_and_observant_coordinate(
+-        mpm_space_viewpoint_center,
+-        mpm_space_vertical_upward_axis,
+-        rotation_matrices,
+-        scale_origin,
+-        original_mean_pos,
++    mpm_space_viewpoint_center = torch.tensor(camera_params["mpm_space_viewpoint_center"], device="cuda").view(1, 3)
++    # The frames are rendered with bottom_shift undone, so the view centre moves with them
++    # and the camera keeps looking at the same point of the MPM space.
++    mpm_space_viewpoint_center = mpm_space_viewpoint_center - torch.tensor([0.0, 0.0, bottom_shift], device="cuda")
++    init_radius = camera_params["init_radius"]
++    if camera_params["mpm_space_camera_radius"] is not None:
++        init_radius = camera_params["mpm_space_camera_radius"] / scale_origin.item()
++    mpm_space_vertical_upward_axis = torch.tensor(camera_params["mpm_space_vertical_upward_axis"], device="cuda").view(1, 3)
++    viewpoint_center_worldspace, observant_coordinates = get_center_view_worldspace_and_observant_coordinate(
++        mpm_space_viewpoint_center, mpm_space_vertical_upward_axis,
++        rotation_matrices, scale_origin, original_mean_pos,
+     )
+ 
+-    # run the simulation
+-    if args.output_ply or args.output_h5:
+-        directory_to_save = os.path.join(args.output_path, "simulation_ply")
+-        if not os.path.exists(directory_to_save):
+-            os.makedirs(directory_to_save)
+-
+-        save_data_at_frame(
+-            mpm_solver,
+-            directory_to_save,
+-            0,
+-            save_to_ply=args.output_ply,
+-            save_to_h5=args.output_h5,
+-        )
++
+ 
+     substep_dt = time_params["substep_dt"]
+     frame_dt = time_params["frame_dt"]
+     frame_num = time_params["frame_num"]
+     step_per_frame = int(frame_dt / substep_dt)
+-    opacity_render = opacity
+-    shs_render = shs
+-    height = None
+-    width = None
+-    for frame in tqdm(range(frame_num)):
++
++    frames_dir = os.path.join(args.output_path, "frames")
++    if os.path.exists(frames_dir): shutil.rmtree(frames_dir)
++    os.makedirs(frames_dir, exist_ok=True)
++
++    for frame in tqdm(range(frame_num), desc="Simulating Frames"):
+         current_camera = get_camera_view(
+-            model_path,
++            args.model_path,
+             default_camera_index=camera_params["default_camera_index"],
+             center_view_world_space=viewpoint_center_worldspace,
+             observant_coordinates=observant_coordinates,
+             show_hint=camera_params["show_hint"],
+             init_azimuthm=camera_params["init_azimuthm"],
+             init_elevation=camera_params["init_elevation"],
+-            init_radius=camera_params["init_radius"],
++            init_radius=init_radius,
++            fov_degrees=camera_params["camera_fov_degrees"],
+             move_camera=camera_params["move_camera"],
+             current_frame=frame,
+             delta_a=camera_params["delta_a"],
+             delta_e=camera_params["delta_e"],
+             delta_r=camera_params["delta_r"],
+         )
+-        rasterize = initialize_resterize(
+-            current_camera, gaussians, pipeline, background
+-        )
+ 
+-        for step in range(step_per_frame):
+-            mpm_solver.p2g2p(frame, substep_dt, device=device)
+-
+-        if args.output_ply or args.output_h5:
+-            save_data_at_frame(
+-                mpm_solver,
+-                directory_to_save,
+-                frame + 1,
+-                save_to_ply=args.output_ply,
+-                save_to_h5=args.output_h5,
+-            )
++        rasterize = initialize_resterize(current_camera, gaussians, pipeline, background)
++        pos = mpm_solver.export_particle_x_to_torch()[:gs_num].to(device)
+ 
+         if args.render_img:
+-            pos = mpm_solver.export_particle_x_to_torch()[:gs_num].to(device)
+-            cov3D = mpm_solver.export_particle_cov_to_torch()
+-            rot = mpm_solver.export_particle_R_to_torch()
+-            cov3D = cov3D.view(-1, 6)[:gs_num].to(device)
+-            rot = rot.view(-1, 3, 3)[:gs_num].to(device)
+-
+-            pos = apply_inverse_rotations(
+-                undotransform2origin(
+-                    undoshift2center111(pos), scale_origin, original_mean_pos
+-                ),
+-                rotation_matrices,
++            cov3D = mpm_solver.export_particle_cov_to_torch().view(-1, 6)[:gs_num].to(device)
++
++            pos_render = transform_to_original_coordinates(
++                undoshift2center111(pos, preprocessing_params["z_shift_value"]),
++                scale_origin, original_mean_pos, rotation_matrices
+             )
+-            cov3D = cov3D / (scale_origin * scale_origin)
+-            cov3D = apply_inverse_cov_rotations(cov3D, rotation_matrices)
+-            opacity = opacity_render
+-            shs = shs_render
+-            if preprocessing_params["sim_area"] is not None:
+-                pos = torch.cat([pos, unselected_pos], dim=0)
+-                cov3D = torch.cat([cov3D, unselected_cov], dim=0)
++            cov3D_render = apply_inverse_cov_rotations(cov3D / (scale_origin ** 2), rotation_matrices)
++
++            if unselected_pos is not None and preprocessing_params["render_outside_sim_area"]:
++                pos_render = torch.cat([pos_render, unselected_pos], dim=0)
++                cov3D_render = torch.cat([cov3D_render, unselected_cov], dim=0)
+                 opacity = torch.cat([opacity_render, unselected_opacity], dim=0)
+                 shs = torch.cat([shs_render, unselected_shs], dim=0)
++            else:
++                opacity, shs = opacity_render, shs_render
+ 
+-            colors_precomp = convert_SH(shs, current_camera, gaussians, pos, rot)
+-            rendering, raddi = rasterize(
+-                means3D=pos,
+-                means2D=init_screen_points,
++            colors_precomp = convert_SH(shs, current_camera, gaussians, pos_render)
++            rendering, _ = rasterize(
++                means3D=pos_render,
++                means2D=None,
+                 shs=None,
+                 colors_precomp=colors_precomp,
+                 opacities=opacity,
+-                scales=None,
+-                rotations=None,
+-                cov3D_precomp=cov3D,
+-            )
+-            cv2_img = rendering.permute(1, 2, 0).detach().cpu().numpy()
+-            cv2_img = cv2.cvtColor(cv2_img, cv2.COLOR_BGR2RGB)
+-            if height is None or width is None:
+-                height = cv2_img.shape[0] // 2 * 2
+-                width = cv2_img.shape[1] // 2 * 2
+-            assert args.output_path is not None
+-            cv2.imwrite(
+-                os.path.join(args.output_path, f"{frame}.png".rjust(8, "0")),
+-                255 * cv2_img,
++                scales=None, rotations=None,
++                cov3D_precomp=cov3D_render,
+             )
+ 
++            cv2_img = cv2.cvtColor(rendering.permute(1, 2, 0).detach().cpu().numpy(), cv2.COLOR_BGR2RGB)
++            cv2.imwrite(os.path.join(frames_dir, f"{frame:05d}.png"), 255 * cv2_img)
++
++        for _ in range(step_per_frame):
++            mpm_solver.p2g2p(frame, substep_dt, device=device)
++
+     if args.render_img and args.compile_video:
+-        fps = int(1.0 / time_params["frame_dt"])
+-        os.system(
+-            f"ffmpeg -framerate {fps} -i {args.output_path}/%04d.png -c:v libx264 -s {width}x{height} -y -pix_fmt yuv420p {args.output_path}/output.mp4"
+-        )
++        frame_files = sorted(glob.glob(os.path.join(frames_dir, '*.png')))
++        if frame_files:
++            fps = int(1.0 / time_params["frame_dt"])
++            video_path = os.path.join(frames_dir, 'output.mp4')
++            compile_video(frames_dir, video_path, fps)
+diff --git a/material_field.py b/material_field.py
+new file mode 100644
+index 0000000..823e907
+--- /dev/null
++++ b/material_field.py
+@@ -0,0 +1,376 @@
++import numpy as np
++import torch
++from tqdm import tqdm
++from sklearn.cluster import DBSCAN
++from sklearn.neighbors import NearestNeighbors
++from utils.transformation_utils import *
++from collections import Counter
++from mpm_solver_warp.mpm_solver_warp import get_material_name
++
++# Constants
++DEFAULT_VALUES = {
++    'density': 1000.0,
++    'E': 5000.0,
++    'nu': 0.3,
++    'part_label': 0,
++    'material_id': 'stationary'  # Will be converted to ID later
++}
++
++class MaterialProperties:
++    """Encapsulates material properties and provides helper methods"""
++
++    def __init__(self, part_labels, densities, E_values, nu_values, material_ids, conf_values):
++        self.properties = {
++            'part_labels': part_labels,
++            'density': densities,
++            'E': E_values,
++            'nu': nu_values,
++            'material_id': material_ids,
++            'conf': conf_values
++        }
++
++    def get_defaults(self, n_particles):
++        """Get default values for all properties"""
++        defaults = {}
++        for key, values in self.properties.items():
++            if key == 'material_id':
++                default_val = get_material_name("stationary")
++            elif key in ['part_labels']:
++                default_val = DEFAULT_VALUES['part_label']
++            else:
++                default_val = np.mean(values) if len(values) > 0 else DEFAULT_VALUES.get(key, 0.0)
++
++            defaults[key] = np.full(n_particles, default_val, dtype=values.dtype if hasattr(values, 'dtype') else np.float32)
++        return defaults
++
++    def assign_from_neighbors(self, particle_idx, neighbor_indices, distances, weighted=False):
++        """Assign material properties from K nearest neighbors"""
++        results = {}
++
++        # Distance-based weights
++        weights = 1.0 / (distances + 1e-8)
++        weights = weights / np.sum(weights)
++
++        for prop_name, prop_values in self.properties.items():
++            neighbor_values = prop_values[neighbor_indices]
++
++            if prop_name in ['material_id', 'part_labels']:
++                # Categorical properties - use mode (weighted or unweighted)
++                if weighted:
++                    unique_vals, inv_indices = np.unique(neighbor_values, return_inverse=True)
++                    votes = np.bincount(inv_indices, weights=weights)
++                    results[prop_name] = unique_vals[np.argmax(votes)]
++                else:
++                    results[prop_name] = Counter(neighbor_values).most_common(1)[0][0]
++            else:
++                # Continuous properties - use mean (weighted or unweighted)
++                if weighted:
++                    results[prop_name] = np.dot(weights, neighbor_values)
++                else:
++                    results[prop_name] = np.mean(neighbor_values)
++
++        return results
++
++
++def transform_to_original_coordinates(positions, scale_origin, original_mean_pos, rotation_matrices):
++    """Helper function to transform positions back to original coordinate system"""
++    return apply_inverse_rotations(
++        undotransform2origin(positions, scale_origin, original_mean_pos),
++        rotation_matrices,
++    )
++
++
++def extract_material_properties(params):
++    """Extract and convert material properties from params dictionary"""
++    def to_numpy(tensor_or_array):
++        return tensor_or_array.cpu().numpy() if torch.is_tensor(tensor_or_array) else tensor_or_array
++
++    part_labels = to_numpy(params['part_labels'])
++    densities = to_numpy(params['density'])
++    E_values = to_numpy(params['E'])
++    nu_values = to_numpy(params['nu'])
++    material_ids = to_numpy(params['material_id'])
++    conf_values = params['conf']  # numpy array already
++
++    return MaterialProperties(part_labels, densities, E_values, nu_values, material_ids, conf_values)
++
++
++def perform_knn_smoothing(mpm_solver, params, device, scale_origin, original_mean_pos,
++                         rotation_matrices, k_smoothing_neighbors, nn_distance_threshold,
++                         weighted_assignment, z_shift_value):
++    """Perform K-NN smoothing interpolation for material assignment"""
++    n_particles = mpm_solver.n_particles
++    material_props = extract_material_properties(params)
++
++    # Check if smoothing is needed
++    if len(material_props.properties['part_labels']) == n_particles:
++        return tuple(material_props.properties.values())
++
++
++    # Get and transform positions
++    material_positions = params['pos'].cpu().numpy() if torch.is_tensor(params['pos']) else params['pos']
++    mpm_positions_torch = mpm_solver.export_particle_x_to_torch().to(device)
++    mpm_positions_transformed_np = transform_to_original_coordinates(
++        undoshift2center111(mpm_positions_torch, z_shift_value),
++        scale_origin, original_mean_pos, rotation_matrices
++    ).detach().cpu().numpy()
++
++
++    # Build KNN model and find neighbors
++    nn_model = NearestNeighbors(n_neighbors=k_smoothing_neighbors, algorithm='auto').fit(material_positions)
++    distances_all_k, k_indices = nn_model.kneighbors(mpm_positions_transformed_np)
++
++    # Filter out particles that are too far
++    too_far_mask = distances_all_k[:, 0] > nn_distance_threshold
++    n_too_far = np.sum(too_far_mask)
++
++    assert n_too_far <= 0.1 * n_particles, f"[CRITICAL] More than 10% of particles are too far from nearest neighbor. Distance threshold: {nn_distance_threshold}."
++
++    # Initialize arrays with defaults
++    mapped_properties = material_props.get_defaults(n_particles)
++
++    # Assign properties for particles that are close enough
++    active_indices = np.where(~too_far_mask)[0]
++
++    for i in tqdm(active_indices, desc="Smoothing material assignment", leave=False):
++        neighbor_indices = k_indices[i]
++        distances = distances_all_k[i]
++
++        # Get assignments for this particle from its neighbors
++        assignments = material_props.assign_from_neighbors(i, neighbor_indices, distances, weighted_assignment)
++
++        # Update the mapped arrays
++        for prop_name, value in assignments.items():
++            mapped_properties[prop_name][i] = value
++
++
++    return tuple(mapped_properties.values())
++
++
++def apply_material_field_to_simulation(mpm_solver, params, device="cuda:0",
++                                       scale_origin=None, original_mean_pos=None, rotation_matrices=None,
++                                       only_handle_largest_cluster=True, fix_ground=True,
++                                       ground_delta_z=0.05, ground_buffer_xy=0.5, ground_anchor_percentile=0,
++                                       stationary_cluster_buffer=0.1,
++                                       k_smoothing_neighbors=10,
++                                       nn_distance_threshold=0.1,
++                                       weighted_assignment=False,
++                                       z_shift_value=0.0,
++                                       ):
++    """Apply material properties to particles based on material field data loaded from a point cloud."""
++    # Check if material properties exist in the params
++    missing = [k for k in ['part_labels', 'density', 'E', 'nu', 'material_id', 'conf'] if k not in params]
++    assert not missing, f"Missing required keys: {missing}, Available: {list(params.keys())}"
++
++
++    # Perform K-NN smoothing if needed
++    part_labels, densities, E_values, nu_values, material_ids, conf_values = perform_knn_smoothing(
++        mpm_solver, params, device, scale_origin, original_mean_pos, rotation_matrices,
++        k_smoothing_neighbors, nn_distance_threshold, weighted_assignment, z_shift_value
++    )
++
++    # Setup boundary conditions
++    positions = mpm_solver.mpm_state.particle_x.numpy()
++    bc_conditions = []
++
++    if fix_ground:
++        bc_conditions += fix_to_ground(mpm_solver, positions, ground_delta_z, ground_buffer_xy,
++                                       anchor_percentile=ground_anchor_percentile)
++
++    bc_conditions += handle_stationary_clusters(
++        mpm_solver, positions, material_ids, eps=0.03, min_samples=8,
++        start_time=0.0, end_time=1e9, buffer=stationary_cluster_buffer,
++        only_handle_largest_cluster=only_handle_largest_cluster
++    )
++
++    # Apply material properties to all particles
++    _apply_material_properties_to_solver(mpm_solver, positions, densities, E_values, nu_values, material_ids, device)
++
++    return conf_values, bc_conditions
++
++
++def _apply_material_properties_to_solver(mpm_solver, positions, densities, E_values, nu_values, material_ids, device):
++    """Apply material properties to the MPM solver efficiently"""
++    n_particles = len(positions)
++
++    # Create material parameters list efficiently
++    additional_params_list = [
++        {
++            "point": positions[i].tolist(),
++            "size": [0.001, 0.001, 0.001],  # Tiny region for each particle
++            "density": float(densities[i]),
++            "E": float(E_values[i]),
++            "nu": float(nu_values[i]),
++            "material": int(material_ids[i]),
++        }
++        for i in tqdm(range(n_particles), desc="Applying material properties", leave=False)
++    ]
++
++    # Apply to solver
++    material_params = {"additional_material_params": additional_params_list}
++    mpm_solver.set_parameters_dict(material_params, device=device)
++    mpm_solver.finalize_mu_lam(device=device)
++
++def handle_stationary_clusters(mpm_solver, positions, material_ids,
++                               eps=0.03, min_samples=10,
++                               start_time=0.0, end_time=1e6, buffer=0.0,
++                               only_handle_largest_cluster=True):
++    """
++    Automatically clusters stationary particles and creates one cuboid BC per cluster.
++
++    Args:
++        mpm_solver: MPM solver instance
++        positions: (N, 3) numpy array of particle positions
++        material_ids: length-N array of material IDs for each particle
++        eps: DBSCAN max distance for two samples to be in the same neighborhood
++        min_samples: DBSCAN min number of samples to form a dense region
++        start_time: BC start time
++        end_time: BC end time
++        buffer: an optional buffer to extend each bounding box in all directions (in world units)
++        only_handle_largest_cluster: if True, only create a boundary condition for the largest cluster
++    """
++    # 1) Filter only the stationary particles
++    stationary_mask = (material_ids == get_material_name("stationary"))
++    stationary_positions = positions[stationary_mask]
++
++    if len(stationary_positions) == 0:
++        return []
++
++    # 2) Run DBSCAN to find clusters among stationary positions
++    clustering = DBSCAN(eps=eps, min_samples=min_samples)
++    labels = clustering.fit_predict(stationary_positions)
++
++    unique_labels = np.unique(labels)
++    if len(unique_labels) == 1 and unique_labels[0] == -1:
++        return []
++
++    # Filter out noise label (-1)
++    valid_labels = unique_labels[unique_labels != -1]
++    cluster_sizes = {label: np.sum(labels == label) for label in valid_labels}
++    # If only handling the largest cluster, find it and only process that one
++    if only_handle_largest_cluster and len(valid_labels) > 1:
++        # Count number of points in each cluster
++        # Find the label of the largest cluster
++        largest_cluster_label = max(cluster_sizes.items(), key=lambda x: x[1])[0]
++        # Override valid_labels to only include the largest cluster
++        valid_labels = np.array([largest_cluster_label])
++
++    bc_conditions = []
++    # 3) For each cluster, compute bounding box and add one cuboid BC
++    for cluster_id in valid_labels:
++        cluster_points = stationary_positions[labels == cluster_id]
++        min_xyz = cluster_points.min(axis=0)
++        max_xyz = cluster_points.max(axis=0)
++
++
++        # bounding box center
++        center = 0.5 * (min_xyz + max_xyz)
++        # half-size
++        halfsize = 0.5 * (max_xyz - min_xyz)
++
++        # add optional buffer
++        halfsize += buffer
++        # 4) Create a single velocity-on-cuboid boundary condition for this cluster
++        #    velocity=0, effectively pins that region for the entire simulation
++        mpm_solver.set_velocity_on_cuboid(
++            point=center.tolist(),
++            size=halfsize.tolist(),
++            velocity=[0.0, 0.0, 0.0],
++            start_time=start_time,
++            end_time=end_time,
++            reset=1   # reset=1 forcibly sets velocity each step
++        )
++
++        # Collect the boundary condition data
++        bc_conditions.append({
++            "type": "stationary_cluster",
++            "cluster_id": int(cluster_id),
++            "point": center.tolist(),
++            "size": halfsize.tolist(),
++            "velocity": [0.0, 0.0, 0.0],
++            "start_time": start_time,
++            "end_time": end_time,
++            "reset": 1,
++            "cluster_size": int(cluster_sizes[cluster_id])
++        })
++
++    return bc_conditions
++
++
++# Ground anchoring assumes an upright object with a vertical Z axis.
++def fix_to_ground(mpm_solver, positions, delta_z=0.02, buffer_xy=0.5, min_z_percentile=1,
++                  start_time=0.0, end_time=1e6, anchor_percentile=0):
++    """
++    Creates a thin cuboid boundary condition at the base of the point cloud to fix it to an imaginary ground.
++
++    Args:
++        mpm_solver: MPM solver instance
++        positions: (N, 3) numpy array of particle positions
++        delta_z: thickness of the ground boundary condition in z direction
++        buffer_xy: additional buffer to extend the boundary in x and y directions (in world units)
++        min_z_percentile: percentile to use for determining the lowest z position (1=min, 5=5th percentile)
++        start_time: BC start time
++        end_time: BC end time
++        visualize: whether to visualize the ground boundary condition
++        output_path: directory to save visualization if visualize=True
++        anchor_percentile: the slab reaches delta_z above this percentile of z (0 = the lowest point)
++    """
++    # Find the min and max positions in x, y dimensions
++    min_xy = positions[:, :2].min(axis=0)
++    max_xy = positions[:, :2].max(axis=0)
++
++    # Calculate size of the ground plane in x,y dimensions
++    size_xy = max_xy - min_xy
++
++    # Find the lowest z-coordinate (using a percentile to avoid outliers)
++    if min_z_percentile > 1:
++        min_z = np.percentile(positions[:, 2], min_z_percentile)
++    else:
++        min_z = positions[:, 2].min()
++
++
++    # A sparse tail of particles below the object's real base would otherwise take the whole slab
++    # and leave the base free, so the slab can reach delta_z above a low percentile of z instead.
++    # With 0 it is the original slab, delta_z thick above the lowest point, computed the original way.
++    if anchor_percentile > 0:
++        z_top = max(min_z, np.percentile(positions[:, 2], anchor_percentile)) + delta_z
++        center_z = (min_z + z_top) / 2
++        half_z = (z_top - min_z) / 2
++    else:
++        center_z = min_z + delta_z / 2
++        half_z = delta_z / 2
++
++    # Calculate center of the ground plane
++    ground_center = [
++        (min_xy[0] + max_xy[0]) / 2,  # x center
++        (min_xy[1] + max_xy[1]) / 2,  # y center
++        center_z  # z of the slab's middle
++    ]
++
++    # Calculate half-size of the ground plane (including buffer)
++    ground_halfsize = [
++        size_xy[0] / 2 + buffer_xy,  # x half-size with buffer
++        size_xy[1] / 2 + buffer_xy,  # y half-size with buffer
++        half_z  # z half-size
++    ]
++
++    # Create the velocity-on-cuboid boundary condition for the ground
++    mpm_solver.set_velocity_on_cuboid(
++        point=ground_center,
++        size=ground_halfsize,
++        velocity=[0.0, 0.0, 0.0],
++        start_time=start_time,
++        end_time=end_time,
++        reset=1  # reset=1 forcibly sets velocity each step
++    )
++
++    ground_bc = {
++        "type": "ground",
++        "point": ground_center,
++        "size": ground_halfsize,
++        "velocity": [0.0, 0.0, 0.0],
++        "start_time": start_time,
++        "end_time": end_time,
++        "reset": 1
++    }
++    return [ground_bc]
+diff --git a/mpm_solver_warp/engine_utils.py b/mpm_solver_warp/engine_utils.py
+index d130cca..ccf1fcb 100644
+--- a/mpm_solver_warp/engine_utils.py
++++ b/mpm_solver_warp/engine_utils.py
+@@ -4,6 +4,7 @@ import os
+ import sys
+ import warp as wp
+ import torch
++from plyfile import PlyData, PlyElement
+ 
+ 
+ def save_data_at_frame(mpm_solver, dir_name, frame, save_to_ply=True, save_to_h5=False):
+diff --git a/mpm_solver_warp/mpm_solver_warp.py b/mpm_solver_warp/mpm_solver_warp.py
+index 7729965..30528a4 100644
+--- a/mpm_solver_warp/mpm_solver_warp.py
++++ b/mpm_solver_warp/mpm_solver_warp.py
+@@ -7,6 +7,38 @@ from warp_utils import *
+ from mpm_utils import *
+ 
+ 
++MATERIAL_ID_TO_NAME = {
++    0: "jelly",
++    1: "metal",
++    2: "sand",
++    3: "visplas",
++    4: "fluid",
++    5: "snow",
++    6: "stationary"
++}
++
++EXCLUDED_MATERIAL_NAMES = ["visplas", "fluid"]
++NAME_TO_MATERIAL_ID = {name: i for i, name in MATERIAL_ID_TO_NAME.items() if name not in EXCLUDED_MATERIAL_NAMES}
++
++
++def get_material_name(material_id):
++    """
++    Convert material ID to a human-readable name based on the MPM material types.
++
++    Args:
++        material_id: Integer material ID
++
++    Returns:
++        String name of the material
++    """
++    return NAME_TO_MATERIAL_ID.get(material_id, -1)
++
++def get_material_id(material_name):
++    """
++    Convert material name to a material ID based on the MPM material types.
++    """
++    return NAME_TO_MATERIAL_ID.get(material_name, -1)
++
+ class MPM_Simulator_WARP:
+     def __init__(self, n_particles, n_grid=100, grid_lim=1.0, device="cuda:0"):
+         self.initialize(n_particles, n_grid, grid_lim, device=device)
+@@ -16,9 +48,6 @@ class MPM_Simulator_WARP:
+         self.n_particles = n_particles
+ 
+         self.mpm_model = MPMModelStruct()
+-        # domain will be [0,grid_lim]*[0,grid_lim]*[0,grid_lim] !!!
+-        # domain will be [0,grid_lim]*[0,grid_lim]*[0,grid_lim] !!!
+-        # domain will be [0,grid_lim]*[0,grid_lim]*[0,grid_lim] !!!
+         self.mpm_model.grid_lim = grid_lim
+         self.mpm_model.n_grid = n_grid
+         self.mpm_model.grid_dim_x = self.mpm_model.n_grid
+@@ -35,6 +64,7 @@ class MPM_Simulator_WARP:
+         self.mpm_model.nu = wp.zeros(shape=n_particles, dtype=float, device=device)
+         self.mpm_model.mu = wp.zeros(shape=n_particles, dtype=float, device=device)
+         self.mpm_model.lam = wp.zeros(shape=n_particles, dtype=float, device=device)
++        self.mpm_model.bulk = wp.zeros(shape=n_particles, dtype=float, device=device)
+ 
+         self.mpm_model.update_cov_with_F = False
+ 
+@@ -126,6 +156,11 @@ class MPM_Simulator_WARP:
+             device=device,
+         )
+ 
++
++
++
++
++
+         self.time = 0.0
+ 
+         self.grid_postprocess = []
+@@ -246,19 +281,10 @@ class MPM_Simulator_WARP:
+ 
+     def set_parameters_dict(self, kwargs={}, device="cuda:0"):
+         if "material" in kwargs:
+-            if kwargs["material"] == "jelly":
+-                self.mpm_model.material = 0
+-            elif kwargs["material"] == "metal":
+-                self.mpm_model.material = 1
+-            elif kwargs["material"] == "sand":
+-                self.mpm_model.material = 2
+-            elif kwargs["material"] == "foam":
+-                self.mpm_model.material = 3
+-            elif kwargs["material"] == "snow":
+-                self.mpm_model.material = 4
+-            elif kwargs["material"] == "plasticine":
+-                self.mpm_model.material = 5
+-            else:
++            print("Setting material to ", kwargs["material"])
++            self.mpm_model.material = get_material_name(kwargs["material"])
++            print("Material ID: ", self.mpm_model.material)
++            if self.mpm_model.material == -1:
+                 raise TypeError("Undefined material type")
+ 
+         if "grid_lim" in kwargs:
+@@ -289,6 +315,17 @@ class MPM_Simulator_WARP:
+             dtype=wp.vec3,
+             device=device,
+         )
++        # Add a new array to store material type for each particle
++        self.mpm_state.particle_material = wp.zeros(
++            shape=self.n_particles, dtype=int, device=device
++        )  # particle material type
++
++        wp.launch(
++                kernel=set_value_to_int_array,
++                dim=self.n_particles,
++                inputs=[self.mpm_state.particle_material, self.mpm_model.material],
++                device=device,
++            )
+ 
+         if "E" in kwargs:
+             wp.launch(
+@@ -304,6 +341,14 @@ class MPM_Simulator_WARP:
+                 inputs=[self.mpm_model.nu, kwargs["nu"]],
+                 device=device,
+             )
++        if "bulk_modulus" in kwargs:
++            wp.launch(
++                kernel=set_value_to_float_array,
++                dim=self.n_particles,
++                inputs=[self.mpm_model.bulk, kwargs["bulk_modulus"]],
++                device=device
++            )
++
+         if "yield_stress" in kwargs:
+             val = kwargs["yield_stress"]
+             wp.launch(
+@@ -326,6 +371,14 @@ class MPM_Simulator_WARP:
+                 kwargs["g"][0], kwargs["g"][1], kwargs["g"][2]
+             )
+ 
++        if "spawn_offset" in kwargs:
++            offset = kwargs["spawn_offset"]
++            pos_torch = self.export_particle_x_to_torch()
++            pos_torch[:, 0] += offset[0]
++            pos_torch[:, 1] += offset[1]
++            pos_torch[:, 2] += offset[2]
++            self.import_particle_x_from_torch(pos_torch)
++
+         if "density" in kwargs:
+             density_value = kwargs["density"]
+             wp.launch(
+@@ -358,6 +411,10 @@ class MPM_Simulator_WARP:
+                 param_modifier = MaterialParamsModifier()
+                 param_modifier.point = wp.vec3(params["point"])
+                 param_modifier.size = wp.vec3(params["size"])
++                if isinstance(params["material"], str):
++                    params["material"] = get_material_name(params["material"])
++
++                param_modifier.material = params["material"]
+                 param_modifier.density = params["density"]
+                 param_modifier.E = params["E"]
+                 param_modifier.nu = params["nu"]
+@@ -387,6 +444,15 @@ class MPM_Simulator_WARP:
+             device=device,
+         )
+ 
++    def finalize_mu_lam_bulk(self, device = "cuda:0"):
++        wp.launch(kernel = compute_mu_lam_from_E_nu, dim = self.n_particles, inputs = [self.mpm_state, self.mpm_model], device=device)
++        wp.launch(kernel=compute_bulk,
++                  dim=self.n_particles,
++                  inputs=[self.mpm_state, self.mpm_model],
++                  device=device
++                  )
++
++
+     def p2g2p(self, step, dt, device="cuda:0"):
+         grid_size = (
+             self.mpm_model.grid_dim_x,
+@@ -435,6 +501,7 @@ class MPM_Simulator_WARP:
+                 device=device,
+             )  # F and stress are updated
+ 
++
+         # p2g
+         with wp.ScopedTimer(
+             "p2g",
+@@ -499,14 +566,6 @@ class MPM_Simulator_WARP:
+                 device=device,
+             )  # x, v, C, F_trial are updated
+ 
+-        #### CFL check ####
+-        # particle_v = self.mpm_state.particle_v.numpy()
+-        # if np.max(np.abs(particle_v)) > self.mpm_model.dx / dt:
+-        #     print("max particle v: ", np.max(np.abs(particle_v)))
+-        #     print("max allowed  v: ", self.mpm_model.dx / dt)
+-        #     print("does not allow v*dt>dx")
+-        #     input()
+-        #### CFL check ####
+         self.time = self.time + dt
+ 
+     # set particle densities to all_particle_densities,
+@@ -561,6 +620,9 @@ class MPM_Simulator_WARP:
+     def export_particle_x_to_torch(self):
+         return wp.to_torch(self.mpm_state.particle_x)
+ 
++    def export_particle_stress_to_torch(self):
++        return wp.to_torch(self.mpm_state.particle_stress)
++
+     def export_particle_v_to_torch(self):
+         return wp.to_torch(self.mpm_state.particle_v)
+ 
+diff --git a/mpm_solver_warp/mpm_utils.py b/mpm_solver_warp/mpm_utils.py
+index aab297b..e1acb84 100644
+--- a/mpm_solver_warp/mpm_utils.py
++++ b/mpm_solver_warp/mpm_utils.py
+@@ -4,6 +4,8 @@ import numpy as np
+ import math
+ 
+ 
++
++
+ # compute stress from F
+ @wp.func
+ def kirchoff_stress_FCR(
+@@ -15,6 +17,16 @@ def kirchoff_stress_FCR(
+     return 2.0 * mu * (F - R) * wp.transpose(F) + id * lam * J * (J - 1.0)
+ 
+ 
++@wp.func
++def kirchoff_stress_water(
++    J: float, bulk: float
++):
++    gamma = 1.1 # gamma is set to be a liitle greater than 1 for weakly compressible fluids
++    pressure = -bulk * (wp.pow(J, -gamma) - 1.)
++    id = wp.mat33(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
++    cauchy_stress = id * pressure
++    return J * cauchy_stress
++
+ @wp.func
+ def kirchoff_stress_neoHookean(
+     F: wp.mat33, U: wp.mat33, V: wp.mat33, J: float, sig: wp.vec3, mu: float, lam: float
+@@ -94,6 +106,8 @@ def von_mises_return_mapping(F_trial: wp.mat33, model: MPMModelStruct, p: int):
+     cond = wp.vec3(
+         tau[0] - sum_tau / 3.0, tau[1] - sum_tau / 3.0, tau[2] - sum_tau / 3.0
+     )
++
++
+     if wp.length(cond) > model.yield_stress[p]:
+         epsilon_hat = epsilon - wp.vec3(temp, temp, temp)
+         epsilon_hat_norm = wp.length(epsilon_hat) + 1e-6
+@@ -112,6 +126,7 @@ def von_mises_return_mapping(F_trial: wp.mat33, model: MPMModelStruct, p: int):
+         )
+         F_elastic = U * sig_elastic * wp.transpose(V)
+         if model.hardening == 1:
++
+             model.yield_stress[p] = (
+                 model.yield_stress[p] + 2.0 * model.mu[p] * model.xi * delta_gamma
+             )
+@@ -272,6 +287,10 @@ def compute_mu_lam_from_E_nu(state: MPMStateStruct, model: MPMModelStruct):
+         model.E[p] * model.nu[p] / ((1.0 + model.nu[p]) * (1.0 - 2.0 * model.nu[p]))
+     )
+ 
++@wp.kernel
++def compute_bulk(state:MPMStateStruct, model:MPMModelStruct):
++    p = wp.tid()
++    model.bulk[p] = model.lam[p] + 2./3. * model.mu[p]
+ 
+ @wp.kernel
+ def zero_grid(state: MPMStateStruct, model: MPMModelStruct):
+@@ -318,10 +337,6 @@ def update_cov(state: MPMStateStruct, p: int, grad_v: wp.mat33, dt: float):
+ 
+ @wp.kernel
+ def p2g_apic_with_stress(state: MPMStateStruct, model: MPMModelStruct, dt: float):
+-    # input given to p2g:   particle_stress
+-    #                       particle_x
+-    #                       particle_v
+-    #                       particle_C
+     p = wp.tid()
+     if state.particle_selection[p] == 0:
+         stress = state.particle_stress[p]
+@@ -342,6 +357,7 @@ def p2g_apic_with_stress(state: MPMStateStruct, model: MPMModelStruct, dt: float
+         )
+         dw = wp.mat33(fx - wp.vec3(1.5), -2.0 * (fx - wp.vec3(1.0)), fx - wp.vec3(0.5))
+ 
++        material = state.particle_material[p]
+         for i in range(0, 3):
+             for j in range(0, 3):
+                 for k in range(0, 3):
+@@ -363,16 +379,19 @@ def p2g_apic_with_stress(state: MPMStateStruct, model: MPMModelStruct, dt: float
+                         C = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+ 
+                     elastic_force = -state.particle_vol[p] * stress * dweight
+-                    v_in_add = (
+-                        weight
+-                        * state.particle_mass[p]
+-                        * (state.particle_v[p] + C * dpos)
+-                        + dt * elastic_force
+-                    )
++
++
++                    v_in_add = wp.vec3(0.0, 0.0, 0.0)
++                    added_mass = 0.0
++
++                    v_in_add = (weight * state.particle_mass[p] *
++                                (state.particle_v[p] + C * dpos)
++                                + dt * elastic_force)
++                    added_mass = weight * state.particle_mass[p]
++
++
+                     wp.atomic_add(state.grid_v_in, ix, iy, iz, v_in_add)
+-                    wp.atomic_add(
+-                        state.grid_m, ix, iy, iz, weight * state.particle_mass[p]
+-                    )
++                    wp.atomic_add(state.grid_m, ix, iy, iz, added_mass)
+ 
+ 
+ # add gravity
+@@ -393,11 +412,14 @@ def grid_normalization_and_gravity(
+ @wp.kernel
+ def g2p(state: MPMStateStruct, model: MPMModelStruct, dt: float):
+     p = wp.tid()
++    material = state.particle_material[p]
++
+     if state.particle_selection[p] == 0:
+         grid_pos = state.particle_x[p] * model.inv_dx
+         base_pos_x = wp.int(grid_pos[0] - 0.5)
+         base_pos_y = wp.int(grid_pos[1] - 0.5)
+         base_pos_z = wp.int(grid_pos[2] - 0.5)
++
+         fx = grid_pos - wp.vec3(
+             wp.float(base_pos_x), wp.float(base_pos_y), wp.float(base_pos_z)
+         )
+@@ -429,6 +451,7 @@ def g2p(state: MPMStateStruct, model: MPMModelStruct, dt: float):
+                     dweight = compute_dweight(model, w, dw, i, j, k)
+                     new_F = new_F + wp.outer(grid_v, dweight)
+ 
++        # Only update velocity and position for non-stationary materials
+         state.particle_v[p] = new_v
+         state.particle_x[p] = state.particle_x[p] + dt * new_v
+         state.particle_C[p] = new_C
+@@ -440,30 +463,66 @@ def g2p(state: MPMStateStruct, model: MPMModelStruct, dt: float):
+             update_cov(state, p, new_F, dt)
+ 
+ 
++# UniPixie: material 5 is snow (Stomakhin et al. 2013) for particles lighter than
++# SNOW_DENSITY_LIMIT and keeps von Mises with damage (mud, clay) for denser ones; particle
++# density is set once from the material point cloud. Snow clamps the principal stretches to
++# [1 - SNOW_THETA_C, 1 + SNOW_THETA_S] and moves the clamped part into the plastic volume ratio
++# Jp, kept as Jp - 1 in particle_Jp so that the zero-initialised array starts at Jp = 1. Its
++# stress scales mu and lambda by exp(SNOW_XI * (1 - Jp)), clamped to [0.1, 5]. The constants are
++# from the paper. Keep the density threshold aligned with the MPM adapter.
++SNOW_DENSITY_LIMIT = wp.constant(1000.0)
++SNOW_THETA_C = wp.constant(0.025)
++SNOW_THETA_S = wp.constant(0.0075)
++SNOW_XI = wp.constant(10.0)
++
++
++@wp.func
++def snow_return_mapping(F_trial: wp.mat33, state: MPMStateStruct, p: int):
++    U = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
++    V = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
++    sig = wp.vec3(0.0)
++    wp.svd3(F_trial, U, sig, V)
++    clamped = wp.vec3(
++        wp.clamp(sig[0], 1.0 - SNOW_THETA_C, 1.0 + SNOW_THETA_S),
++        wp.clamp(sig[1], 1.0 - SNOW_THETA_C, 1.0 + SNOW_THETA_S),
++        wp.clamp(sig[2], 1.0 - SNOW_THETA_C, 1.0 + SNOW_THETA_S),
++    )
++    jp = (1.0 + state.particle_Jp[p]) * (sig[0] * sig[1] * sig[2]) / (clamped[0] * clamped[1] * clamped[2])
++    state.particle_Jp[p] = jp - 1.0
++    return U * wp.diag(clamped) * wp.transpose(V)
++
++
+ # compute (Kirchhoff) stress = stress(returnMap(F_trial))
+ @wp.kernel
+ def compute_stress_from_F_trial(
+     state: MPMStateStruct, model: MPMModelStruct, dt: float
+ ):
++
+     p = wp.tid()
++    material = state.particle_material[p]
+     if state.particle_selection[p] == 0:
+         # apply return mapping
+-        if model.material == 1:  # metal
++        if material == 1:  # metal
+             state.particle_F[p] = von_mises_return_mapping(
+                 state.particle_F_trial[p], model, p
+             )
+-        elif model.material == 2:  # sand
++        elif material == 2:  # sand
+             state.particle_F[p] = sand_return_mapping(
+                 state.particle_F_trial[p], state, model, p
+             )
+-        elif model.material == 3:  # visplas, with StVk+VM, no thickening
++        elif material == 3:  # visplas, with StVk+VM, no thickening
+             state.particle_F[p] = viscoplasticity_return_mapping_with_StVK(
+                 state.particle_F_trial[p], model, p, dt
+             )
+-        elif model.material == 5:
+-            state.particle_F[p] = von_mises_return_mapping_with_damage(
+-                state.particle_F_trial[p], model, p
+-            )
++        elif material == 5:
++            if state.particle_density[p] < SNOW_DENSITY_LIMIT:
++                state.particle_F[p] = snow_return_mapping(
++                    state.particle_F_trial[p], state, p
++                )
++            else:
++                state.particle_F[p] = von_mises_return_mapping_with_damage(
++                    state.particle_F_trial[p], model, p
++                )
+         else:  # elastic
+             state.particle_F[p] = state.particle_F_trial[p]
+ 
+@@ -474,23 +533,38 @@ def compute_stress_from_F_trial(
+         sig = wp.vec3(0.0)
+         stress = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+         wp.svd3(state.particle_F[p], U, sig, V)
+-        if model.material == 0 or model.material == 5:
++        if material == 0:
+             stress = kirchoff_stress_FCR(
+                 state.particle_F[p], U, V, J, model.mu[p], model.lam[p]
+             )
+-        if model.material == 1:
++        if material == 5:
++            if state.particle_density[p] < SNOW_DENSITY_LIMIT:
++                hardening = wp.clamp(wp.exp(-SNOW_XI * state.particle_Jp[p]), 0.1, 5.0)
++                stress = kirchoff_stress_FCR(
++                    state.particle_F[p], U, V, J, model.mu[p] * hardening, model.lam[p] * hardening
++                )
++            else:
++                stress = kirchoff_stress_FCR(
++                    state.particle_F[p], U, V, J, model.mu[p], model.lam[p]
++                )
++        if material == 1:
+             stress = kirchoff_stress_StVK(
+                 state.particle_F[p], U, V, sig, model.mu[p], model.lam[p]
+             )
+-        if model.material == 2:
++        if material == 2:
+             stress = kirchoff_stress_drucker_prager(
+                 state.particle_F[p], U, V, sig, model.mu[p], model.lam[p]
+             )
+-        if model.material == 3:
++        if material == 3:
+             # temporarily use stvk, subject to change
+             stress = kirchoff_stress_StVK(
+                 state.particle_F[p], U, V, sig, model.mu[p], model.lam[p]
+             )
++        if material == 6: # fluid
++            stress = kirchoff_stress_water(
++                J, model.bulk[p]
++            )
++
+ 
+         stress = (stress + wp.transpose(stress)) / 2.0  # enfore symmetry
+         state.particle_stress[p] = stress
+@@ -577,6 +651,7 @@ def apply_additional_params(
+         model.E[p] = params_modifier.E
+         model.nu[p] = params_modifier.nu
+         state.particle_density[p] = params_modifier.density
++        state.particle_material[p] = params_modifier.material
+ 
+ 
+ @wp.kernel
+@@ -630,3 +705,5 @@ def selection_enforce_particle_velocity_cylinder(
+         velocity_modifier.mask[p] = 1
+     else:
+         velocity_modifier.mask[p] = 0
++
++            # Default all particles to material type 0 (jelly)
+diff --git a/mpm_solver_warp/warp_utils.py b/mpm_solver_warp/warp_utils.py
+index 205cb31..0283848 100644
+--- a/mpm_solver_warp/warp_utils.py
++++ b/mpm_solver_warp/warp_utils.py
+@@ -18,6 +18,7 @@ class MPMModelStruct:
+     lam: wp.array(dtype=float)
+     E: wp.array(dtype=float)
+     nu: wp.array(dtype=float)
++    bulk: wp.array(dtype=float)
+     material: int
+ 
+     ######## for plasticity ####
+@@ -69,6 +70,8 @@ class MPMStateStruct:
+         dtype=wp.vec3, ndim=3
+     )  # grid node momentum/velocity, after grid update
+ 
++    particle_material: wp.array(dtype=int)
++
+ 
+ # for various boundary conditions
+ @wp.struct
+@@ -154,6 +157,7 @@ class MaterialParamsModifier:
+     E: float
+     nu: float
+     density: float
++    material: int
+ 
+ 
+ @wp.struct
+@@ -219,6 +223,12 @@ def set_value_to_float_array(target_array: wp.array(dtype=float), value: float):
+     tid = wp.tid()
+     target_array[tid] = value
+ 
++@wp.kernel
++def set_value_to_int_array(target_array: wp.array(dtype=int), value: int):
++    tid = wp.tid()
++    target_array[tid] = value
++
++
+ 
+ @wp.kernel
+ def get_float_array_product(
+diff --git a/utils/camera_view_utils.py b/utils/camera_view_utils.py
+index efe288a..1a96b53 100644
+--- a/utils/camera_view_utils.py
++++ b/utils/camera_view_utils.py
+@@ -3,7 +3,26 @@ import json
+ import numpy as np
+ import torch
+ from scene.cameras import Camera as GSCamera
+-from utils.graphics_utils import focal2fov
++from utils.graphics_utils import focal2fov, fov2focal
++
++
++# === Utility ===
++# Rodrigues formula for rotation matrix around arbitrary axis
++def _rodrigues_rotation(axis: np.ndarray, angle_deg: float) -> np.ndarray:
++    """Return 3×3 rotation matrix that rotates *angle_deg* degrees around *axis* (right-hand rule)."""
++    axis = axis / np.linalg.norm(axis)
++    angle_rad = np.deg2rad(angle_deg)
++    c = np.cos(angle_rad)
++    s = np.sin(angle_rad)
++    t = 1 - c
++    x, y, z = axis
++    return np.array(
++        [
++            [t * x * x + c, t * x * y - s * z, t * x * z + s * y],
++            [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
++            [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
++        ]
++    )
+ 
+ 
+ def generate_camera_rotation_matrix(camera_to_object, object_vertical_downward):
+@@ -54,40 +73,92 @@ def get_point_on_sphere(azimuth, elevation, radius, center, observant_coordinate
+ 
+ 
+ def get_camera_position_and_rotation(
+-    azimuth, elevation, radius, view_center, observant_coordinates
++    azimuth,
++    elevation,
++    radius,
++    roll,
++    view_center,
++    observant_coordinates,
+ ):
+-    # get camera position
++    """Return (position, 3×3 rotation) for the given spherical coordinates & roll.
++
++    Parameters
++    ----------
++    azimuth, elevation : float
++        Standard spherical coordinates in *degrees* (0° azimuth = +h1 axis).
++    radius : float
++        Distance from camera to *view_center*.
++    roll : float
++        Rotation *around the viewing axis* in degrees.  0° keeps the camera's +X
++        aligned with *observant_coordinates*[:,0]; positive values rotate towards
++        *observant_coordinates*[:,1] (right-hand rule).
++    view_center : (3,) np.ndarray
++    observant_coordinates : (3,3) np.ndarray
++        Local orthonormal basis returned by
++        `get_center_view_worldspace_and_observant_coordinate` (h1, h2, vertical).
++    """
++
++    # --- position on sphere -------------------------------------------------
+     position = get_point_on_sphere(
+         azimuth, elevation, radius, view_center, observant_coordinates
+     )
+-    # get rotation matrix
+-    R = generate_camera_rotation_matrix(
++
++    # --- base rotation (no roll) -------------------------------------------
++    R_base = generate_camera_rotation_matrix(
+         view_center - position, -observant_coordinates[:, 2]
+     )
++
++    # --- apply roll around forward axis ------------------------------------
++    if roll is None:
++        roll = 0.0
++    R_roll = _rodrigues_rotation(R_base[:, 2], roll)
++    R = R_roll @ R_base
++
+     return position, R
+ 
+ 
+-def get_current_radius_azimuth_and_elevation(
+-    camera_position, view_center, observesant_coordinates
++def get_current_radius_azimuth_elevation_roll(
++    camera_position,
++    camera_rotation,
++    view_center,
++    observant_coordinates,
+ ):
+     center2camera = -view_center + camera_position
+     radius = np.linalg.norm(center2camera)
+-    dot_product = np.dot(center2camera, observesant_coordinates[:, 2])
++    dot_product = np.dot(center2camera, observant_coordinates[:, 2])
+     cosine = dot_product / (
+-        np.linalg.norm(center2camera) * np.linalg.norm(observesant_coordinates[:, 2])
++        np.linalg.norm(center2camera) * np.linalg.norm(observant_coordinates[:, 2])
+     )
+     elevation = np.rad2deg(np.pi / 2.0 - np.arccos(cosine))
+-    proj_onto_hori = center2camera - dot_product * observesant_coordinates[:, 2]
+-    dot_product2 = np.dot(proj_onto_hori, observesant_coordinates[:, 0])
++    proj_onto_hori = center2camera - dot_product * observant_coordinates[:, 2]
++    dot_product2 = np.dot(proj_onto_hori, observant_coordinates[:, 0])
+     cosine2 = dot_product2 / (
+-        np.linalg.norm(proj_onto_hori) * np.linalg.norm(observesant_coordinates[:, 0])
++        np.linalg.norm(proj_onto_hori) * np.linalg.norm(observant_coordinates[:, 0])
+     )
+ 
+-    if np.dot(proj_onto_hori, observesant_coordinates[:, 1]) > 0:
++    if np.dot(proj_onto_hori, observant_coordinates[:, 1]) > 0:
+         azimuth = np.rad2deg(np.arccos(cosine2))
+     else:
+         azimuth = -np.rad2deg(np.arccos(cosine2))
+-    return radius, azimuth, elevation
++
++    # --- compute roll via relative rotation --------------------------------
++    cam2world_R = camera_rotation.T  # convert to camera->world
++
++    # Base orientation with zero roll (constructed like in forward synthesis)
++    R_base = generate_camera_rotation_matrix(
++        view_center - camera_position,
++        -observant_coordinates[:, 2],
++    )
++
++    # rotation that maps base frame to the actual camera frame
++    R_rel = cam2world_R @ R_base.T
++
++    # For a pure roll, R_rel is a rotation about the Z (forward) axis, so
++    # we can recover the angle from the upper-left 2×2 block.
++    roll_rad = np.arctan2(R_rel[1, 0], R_rel[0, 0])
++    roll = np.rad2deg(roll_rad)
++
++    return radius, azimuth, elevation, roll
+ 
+ 
+ def get_camera_view(
+@@ -99,22 +170,31 @@ def get_camera_view(
+     init_azimuthm=None,
+     init_elevation=None,
+     init_radius=None,
++    init_roll=None,
+     move_camera=False,
+     current_frame=0,
+     delta_a=0,
+     delta_e=0,
+     delta_r=0,
++    delta_roll=0,
++    fov_degrees=None,
+ ):
+     """Load one of the default cameras for the scene."""
+-    cam_path = os.path.join(model_path, "cameras.json")
++    ## check if model_path is a directory
++    if os.path.isdir(model_path):
++        cam_path = os.path.join(model_path, "cameras.json")
++    else:
++        cam_path = os.path.join(os.path.dirname(model_path), "cameras.json")
++
+     with open(cam_path) as f:
+         data = json.load(f)
+ 
+         if show_hint:
+             if default_camera_index < 0:
+                 default_camera_index = 0
+-            r, a, e = get_current_radius_azimuth_and_elevation(
++            r, a, e, roll = get_current_radius_azimuth_elevation_roll(
+                 data[default_camera_index]["position"],
++                np.asarray(data[default_camera_index]["rotation"]),
+                 center_view_world_space,
+                 observant_coordinates,
+             )
+@@ -122,6 +202,7 @@ def get_camera_view(
+             print("azimuth:    ", a)
+             print("elevation:  ", e)
+             print("radius:     ", r)
++            print("roll:       ", roll)
+             print("Now exit program and set your own input!")
+             exit()
+ 
+@@ -134,15 +215,19 @@ def get_camera_view(
+             assert init_azimuthm is not None
+             assert init_elevation is not None
+             assert init_radius is not None
++            if init_roll is None:
++                init_roll = 0.0
+ 
+             if move_camera:
+                 assert delta_a is not None
+                 assert delta_e is not None
+                 assert delta_r is not None
++                assert delta_roll is not None
+                 position, R = get_camera_position_and_rotation(
+                     init_azimuthm + current_frame * delta_a,
+                     init_elevation + current_frame * delta_e,
+                     init_radius + current_frame * delta_r,
++                    init_roll + current_frame * delta_roll,
+                     center_view_world_space,
+                     observant_coordinates,
+                 )
+@@ -151,11 +236,18 @@ def get_camera_view(
+                     init_azimuthm,
+                     init_elevation,
+                     init_radius,
++                    init_roll,
+                     center_view_world_space,
+                     observant_coordinates,
+                 )
+             raw_camera["rotation"] = R.tolist()
+             raw_camera["position"] = position.tolist()
++            if fov_degrees is not None:
++                # The same horizontal field of view for every object, whatever focal
++                # length its reconstruction cameras were rendered with.
++                focal = fov2focal(np.deg2rad(fov_degrees), raw_camera["width"])
++                raw_camera["fx"] = focal
++                raw_camera["fy"] = focal
+ 
+         tmp = np.zeros((4, 4))
+         tmp[:3, :3] = raw_camera["rotation"]
+diff --git a/utils/decode_param.py b/utils/decode_param.py
+index 5c0f175..9039e23 100644
+--- a/utils/decode_param.py
++++ b/utils/decode_param.py
+@@ -120,6 +120,52 @@ def decode_param_json(json_file):
+ 
+     # preprocessing_params
+     preprocessing_params = {}
++    if "z_shift_value" in sim_params.keys():
++        preprocessing_params["z_shift_value"] = sim_params["z_shift_value"]
++    else:
++        preprocessing_params["z_shift_value"] = 0.0
++
++    # The z at which the object's lowest point starts, whatever its height; None keeps it
++    # centred at z = 1.
++    if "mpm_space_bottom_z" in sim_params.keys():
++        preprocessing_params["mpm_space_bottom_z"] = sim_params["mpm_space_bottom_z"]
++    else:
++        preprocessing_params["mpm_space_bottom_z"] = None
++
++    if "only_handle_largest_cluster" in sim_params.keys():
++        preprocessing_params["only_handle_largest_cluster"] = sim_params["only_handle_largest_cluster"]
++    else:
++        preprocessing_params["only_handle_largest_cluster"] = True
++
++    if "k_smoothing_neighbors" in sim_params.keys():
++        preprocessing_params["k_smoothing_neighbors"] = sim_params["k_smoothing_neighbors"]
++    else:
++        preprocessing_params["k_smoothing_neighbors"] = 10
++
++    if "out_of_bound_check_freq" in sim_params.keys():
++        preprocessing_params["out_of_bound_check_freq"] = sim_params["out_of_bound_check_freq"]
++    else:
++        preprocessing_params["out_of_bound_check_freq"] = 10
++    if "fix_ground" in sim_params.keys():
++        preprocessing_params["fix_ground"] = sim_params["fix_ground"]
++    else:
++        preprocessing_params["fix_ground"] = True
++
++    if "ground_delta_z" in sim_params.keys():
++        preprocessing_params["ground_delta_z"] = sim_params["ground_delta_z"]
++    else:
++        preprocessing_params["ground_delta_z"] = 0.05
++
++    if "ground_anchor_percentile" in sim_params.keys():
++        preprocessing_params["ground_anchor_percentile"] = sim_params["ground_anchor_percentile"]
++    else:
++        preprocessing_params["ground_anchor_percentile"] = 0
++
++    if "stationary_cluster_buffer" in sim_params.keys():
++        preprocessing_params["stationary_cluster_buffer"] = sim_params["stationary_cluster_buffer"]
++    else:
++        preprocessing_params["stationary_cluster_buffer"] = 0.1
++
+     if "opacity_threshold" in sim_params.keys():
+         preprocessing_params["opacity_threshold"] = sim_params["opacity_threshold"]
+     else:
+@@ -140,10 +186,12 @@ def decode_param_json(json_file):
+     else:
+         preprocessing_params["sim_area"] = None
+ 
+-    if "scale" in sim_params.keys():
+-        preprocessing_params["scale"] = sim_params["scale"]
++    # False leaves the Gaussians outside sim_area out of the rendered frames; they are
++    # never simulated, so when rendered they stay frozen where they started.
++    if "render_outside_sim_area" in sim_params.keys():
++        preprocessing_params["render_outside_sim_area"] = sim_params["render_outside_sim_area"]
+     else:
+-        preprocessing_params["scale"] = 1.0
++        preprocessing_params["render_outside_sim_area"] = True
+ 
+     if "particle_filling" in sim_params.keys():
+         preprocessing_params["particle_filling"] = sim_params["particle_filling"]
+@@ -174,7 +222,7 @@ def decode_param_json(json_file):
+ 
+         if not "smooth" in filling_params.keys():
+             filling_params["smooth"] = False
+-        
++
+         if not "visualize" in filling_params.keys():
+             filling_params["visualize"] = False
+     else:
+@@ -214,6 +262,18 @@ def decode_param_json(json_file):
+         camera_params["init_radius"] = sim_params["init_radius"]
+     else:
+         camera_params["init_radius"] = None
++    # For the synthetic camera (default_camera_index -1), to frame every object alike: its
++    # distance from the view centre in MPM units, where the object's longest side is 1,
++    # instead of init_radius in world units, and its horizontal field of view instead of
++    # the focal length of the object's reconstruction cameras.
++    if "mpm_space_camera_radius" in sim_params.keys():
++        camera_params["mpm_space_camera_radius"] = sim_params["mpm_space_camera_radius"]
++    else:
++        camera_params["mpm_space_camera_radius"] = None
++    if "camera_fov_degrees" in sim_params.keys():
++        camera_params["camera_fov_degrees"] = sim_params["camera_fov_degrees"]
++    else:
++        camera_params["camera_fov_degrees"] = None
+     if "delta_a" in sim_params.keys():
+         camera_params["delta_a"] = sim_params["delta_a"]
+     else:
+@@ -231,6 +291,17 @@ def decode_param_json(json_file):
+     else:
+         camera_params["move_camera"] = False
+ 
++    # --- roll ---
++    if "init_roll" in sim_params.keys():
++        camera_params["init_roll"] = sim_params["init_roll"]
++    else:
++        camera_params["init_roll"] = 0.0
++
++    if "delta_roll" in sim_params.keys():
++        camera_params["delta_roll"] = sim_params["delta_roll"]
++    else:
++        camera_params["delta_roll"] = 0.0
++
+     return material_params, bc_params, time_params, preprocessing_params, camera_params
+ 
+ 
+diff --git a/utils/transformation_utils.py b/utils/transformation_utils.py
+index 87973d3..f03d078 100644
+--- a/utils/transformation_utils.py
++++ b/utils/transformation_utils.py
+@@ -3,12 +3,12 @@ import numpy as np
+ from utils.camera_view_utils import *
+ 
+ 
+-def transform2origin(position_tensor, scale = 1.0):
++def transform2origin(position_tensor):
+     min_pos = torch.min(position_tensor, 0)[0]
+     max_pos = torch.max(position_tensor, 0)[0]
+     max_diff = torch.max(max_pos - min_pos)
+     original_mean_pos = (min_pos + max_pos) / 2.0
+-    scale = scale / max_diff
++    scale = 1.0 / max_diff
+     original_mean_pos = original_mean_pos.to(device="cuda")
+     scale = scale.to(device="cuda")
+     new_position_tensor = (position_tensor - original_mean_pos) * scale
+@@ -100,14 +100,14 @@ def apply_cov_rotations(upper_cov_tensor, rotation_matrices):
+     return get_uppder_from_mat(cov_tensor)
+ 
+ 
+-def shift2center111(position_tensor):
++def shift2center111(position_tensor, z_shift_value=0.0):
+     tensor111 = torch.tensor([1.0, 1.0, 1.0], device="cuda")
+-    return position_tensor + tensor111
++    return position_tensor + tensor111 + torch.tensor([0.0, 0.0, z_shift_value], device="cuda")
+ 
+ 
+-def undoshift2center111(position_tensor):
++def undoshift2center111(position_tensor, z_shift_value=0.0):
+     tensor111 = torch.tensor([1.0, 1.0, 1.0], device="cuda")
+-    return position_tensor - tensor111
++    return position_tensor - tensor111 - torch.tensor([0.0, 0.0, z_shift_value], device="cuda")
+ 
+ 
+ def apply_inverse_rotation(position_tensor, rotation_matrix):

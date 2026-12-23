@@ -1,0 +1,30 @@
+# Density and Young's modulus use log10.
+enabled: true
+type: minmax
+density_min: 1.84
+density_max: 3.91
+youngs_modulus_min: 3.88
+youngs_modulus_max: 11.72
+poisson_ratio_min: 0.16
+poisson_ratio_max: 0.45
+lbs:
+  weight_norm_type: standardize
+  weight_mean: 0.0067
+  weight_std: 0.162
+  bias_norm_type: standardize
+  bias_mean: -0.011
+  bias_std: 0.056
+lbs_elasticity:
+  youngs_modulus_min: 3.69896
+  youngs_modulus_max: 8.301029995663981
+  poisson_ratio_min: 0.35
+  poisson_ratio_max: 0.45
+spring_mass:
+  stiffness_norm_type: standardize
+  stiffness_mean: 3.5277753891913513
+  stiffness_std: 0.5833912302247639
+  softness_norm_type: standardize
+  softness_min: 2.0
+  softness_max: 8.0
+  softness_mean: 3.566200657894736
+  softness_std: 1.8666030941397793

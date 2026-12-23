@@ -1,0 +1,77 @@
+# Joint training from scratch. Set the dataset and run directory on the command line.
+run_name: train
+checkpoint_root_dir: outputs
+seed: 42
+batch_size: 1  # Per GPU
+data_worker: 0
+training_epochs: 100
+saving_intervals: 5
+lr: 5.0e-5
+weight_decay: 0.01
+use_mixed_precision: true
+sigma_min: 1.0e-5
+optim:
+  scheduler: {name: wsd, warmup_steps: 500}
+  t_schedule: {name: logitNormal, args: {mean: 0.0, std: 1.0}}
+  grad_clip_norm: 1.0
+  amp_init_scale: 256.0
+  compile_backend: eager
+  endpoint_fraction: 0.5
+  lbs_elasticity_points: 128
+losses:
+  continuous_weight: 1.0
+  categorical_weight: 2.0
+  kl_consistency_weight: 1.0e-4
+  kl_prior_weight: 1.0e-5
+  consistency_noise_level: 0.01
+evaluation:
+  eval_intervals: 5
+  inference_steps: 15
+  mpm_noise_scale: 0.0
+  mpm_fixed_material_style: true
+
+enable_mpm: true
+enable_lbs: true
+enable_lbs_elasticity: true
+enable_spring_mass: true
+encoder:
+  type: grid
+  in_channels: 768
+  model_channels: 192
+  out_dim: 512
+  num_tokens: 64
+  num_blocks: 6
+  n_heads: 8
+decoders:
+  main:
+    latent_dim: 512
+    feature_dim: 512
+    num_blocks: 6
+    n_heads: 8
+    num_pos_freqs: 16
+    use_skip_connection: true
+    encoder_feature_dim: 512
+    use_qk_norm: true
+    time_encoder: {use_stable_freqs: true}
+    style: {enable: true, style_dim: 64}
+  lbs: {architecture: mlp, layer_width: 512, num_layers: 4, loss_weight: 0.8}
+  lbs_elasticity: {out_channels: 2, use_separate_decoder: true, loss_weight: 1.0}
+  spring_mass:
+    vector_channels: 2049
+    latent_dim: 512
+    feature_dim: 512
+    num_blocks: 4
+    n_heads: 8
+    use_qk_norm: true
+    stiffness_loss_weight: 0.5
+    softness_loss_weight: 0.8
+
+data:
+  root: null  # --data
+  points_per_sample: 4096
+  feature_channels: 768
+  mpm_output_channels: 11
+  background_ids: [-1, 7]
+  default_grid_size: [64, 64, 64]
+  extensions: {lbs_dim: 650, stiffness_dim: 2048}
+  normalization: normalization.yaml
